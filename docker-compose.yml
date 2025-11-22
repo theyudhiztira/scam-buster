@@ -1,0 +1,72 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: scam-buster-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: scambuster
+      POSTGRES_PASSWORD: scambuster_dev_pass
+      POSTGRES_DB: scambuster
+      POSTGRES_INITDB_ARGS: "-E UTF8"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./backend/migrations:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scambuster"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: scam-buster-api
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: scambuster
+      DB_PASSWORD: scambuster_dev_pass
+      DB_NAME: scambuster
+      DB_SSLMODE: disable
+      SERVER_PORT: 8080
+      ENV: production
+      CACHE_TTL_HOURS: 24
+      MAX_REDIRECTS: 10
+      VIRUSTOTAL_API_KEY: ""
+      GOOGLE_SAFEBROWSING_API_KEY: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+    container_name: scam-buster-web
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8080
+    depends_on:
+      - backend
+    volumes:
+      - ./apps/web:/app
+      - /app/node_modules
+      - /app/.next
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  default:
+    name: scam-buster-network
