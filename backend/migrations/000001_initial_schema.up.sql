@@ -1,134 +1,110 @@
--- Comprehensive Indonesian Banks Seed Data
--- Based on: https://id.wikipedia.org/wiki/Daftar_bank_di_Indonesia
--- Updated: 2025-11-22
+-- Initial database schema for Scam Buster application
+-- This creates the core tables and indexes
 
--- Clear existing data
-TRUNCATE TABLE valid_institutions;
+-- Create extensions if needed
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
--- HIMBARA (State-Owned Banks)
-INSERT INTO valid_institutions (name, official_domains, logo_url) VALUES
-('Bank Mandiri', ARRAY['bankmandiri.co.id', 'livin.id', 'ibank.bankmandiri.co.id'], 'https://www.bankmandiri.co.id/'),
-('Bank Rakyat Indonesia', ARRAY['bri.co.id', 'ib.bri.co.id', 'bri.id'], 'https://www.bri.co.id/'),
-('Bank Negara Indonesia', ARRAY['bni.co.id', 'bni46.co.id', 'ibank.bni.co.id'], 'https://www.bni.co.id/'),
-('Bank Tabungan Negara', ARRAY['btn.co.id', 'ibtn.co.id', 'banktabungannegara.co.id'], 'https://www.btn.co.id/'),
+-- Valid institutions table for storing legitimate financial institutions
+CREATE TABLE valid_institutions (
+    id VARCHAR(255) PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    official_domains TEXT[] NOT NULL,
+    logo_url TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
 
--- Major Private Banks
-('Bank Central Asia', ARRAY['klikbca.com', 'bca.co.id', 'm-bca.com', 'ibank.klikbca.com'], 'https://www.bca.co.id/'),
-('Bank CIMB Niaga', ARRAY['cimb.co.id', 'cimbniaga.co.id', 'cimbniaga.com', 'octoclicks.co.id'], 'https://www.cimb.co.id/'),
-('Bank Danamon', ARRAY['danamon.co.id', 'd-bank.id'], 'https://www.danamon.co.id/'),
-('Bank Permata', ARRAY['permatabank.com', 'permatanet.com', 'permatabank.co.id'], 'https://www.permatabank.com/'),
-('Bank OCBC NISP', ARRAY['ocbc.id', 'ocbcnisp.com'], 'https://www.ocbc.id/'),
-('Bank Maybank Indonesia', ARRAY['maybank.co.id', 'm2u.com.my'], 'https://www.maybank.co.id/'),
-('Bank Panin', ARRAY['panin.co.id', 'paninbank.co.id'], 'https://www.panin.co.id/'),
-('Bank UOB Indonesia', ARRAY['uob.co.id', 'uobgroup.com'], 'https://www.uob.co.id/'),
-('Bank HSBC Indonesia', ARRAY['hsbc.co.id'], 'https://www.hsbc.co.id/'),
-('Bank DBS Indonesia', ARRAY['dbs.id'], 'https://www.dbs.id/'),
+-- Scan results table for caching scan results
+CREATE TABLE scan_results (
+    id VARCHAR(255) PRIMARY KEY,
+    original_url TEXT NOT NULL,
+    final_url TEXT,
+    verdict VARCHAR(50) DEFAULT 'UNKNOWN',
+    risk_score INTEGER DEFAULT 0 CHECK (risk_score >= 0 AND risk_score <= 100),
+    typosquatting_check JSONB,
+    vt_data JSONB,
+    gsb_data JSONB,
+    scan_count INTEGER DEFAULT 1,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
 
--- Sharia Banks
-('Bank Syariah Indonesia', ARRAY['bankbsi.co.id', 'bsinet.bankbsi.co.id', 'ibsi.co.id'], 'https://www.bankbsi.co.id/'),
-('Bank Muamalat Indonesia', ARRAY['muamalatbank.com', 'bankmuamalat.co.id'], 'https://www.bankmuamalat.co.id/'),
-('Bank Mega Syariah', ARRAY['megasyariah.co.id', 'bankmegasyariah.co.id'], 'https://www.megasyariah.co.id/'),
-('Bank BCA Syariah', ARRAY['bcasyariah.co.id'], 'https://www.bcasyariah.co.id/'),
-('Bank BTPN Syariah', ARRAY['btpnsyariah.com'], 'https://www.btpnsyariah.com/'),
-('Bank Panin Dubai Syariah', ARRAY['paninbanksyariah.co.id'], 'https://www.paninbanksyariah.co.id/'),
-('Bank Aladin Syariah', ARRAY['aladin.co.id'], 'https://www.aladin.co.id/'),
-('Bank KB Syariah', ARRAY['kbsyariah.co.id'], 'https://www.kbsyariah.co.id/'),
+-- Typosquatting data table
+CREATE TABLE typosquatting_data (
+    id VARCHAR(255) PRIMARY KEY,
+    original_domain VARCHAR(255) NOT NULL,
+    typo_domain VARCHAR(255) NOT NULL,
+    similarity_score FLOAT NOT NULL CHECK (similarity_score >= 0 AND similarity_score <= 1),
+    typo_type VARCHAR(50) NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
 
--- Digital Banks
-('Bank Jago', ARRAY['jago.com', 'bank-jago.com'], 'https://www.jago.com/'),
-('Bank Neo Commerce', ARRAY['neobank.co.id', 'bankneocommerce.co.id'], 'https://www.neobank.co.id/'),
-('Bank Seabank', ARRAY['seabank.co.id'], 'https://www.seabank.co.id/'),
-('Bank Digital BCA', ARRAY['blu.id'], 'https://www.blu.id/'),
+-- URL redirects table for tracking redirect chains
+CREATE TABLE url_redirects (
+    id VARCHAR(255) PRIMARY KEY,
+    original_url TEXT NOT NULL,
+    final_url TEXT NOT NULL,
+    redirect_chain JSONB,
+    redirect_count INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
 
--- Regional Banks (BPD)
-('Bank DKI', ARRAY['bankdki.co.id', 'dki.co.id'], 'https://www.bankdki.co.id/'),
-('Bank BJB', ARRAY['bankbjb.co.id', 'bjb.co.id'], 'https://www.bankbjb.co.id/'),
-('Bank Jatim', ARRAY['bankjatim.co.id'], 'https://www.bankjatim.co.id/'),
-('Bank Jateng', ARRAY['bankjateng.co.id'], 'https://www.bankjateng.co.id/'),
-('Bank BPD DIY', ARRAY['bpddiy.co.id'], 'https://www.bpddiy.co.id/'),
-('Bank BPD Bali', ARRAY['bpdbali.co.id'], 'https://www.bpdbali.co.id/'),
-('Bank Sumut', ARRAY['banksumut.com', 'sumut.co.id'], 'https://www.banksumut.com/'),
-('Bank Nagari', ARRAY['banknagari.co.id'], 'https://www.banknagari.co.id/'),
-('Bank Jambi', ARRAY['bankjambi.co.id'], 'https://www.bankjambi.co.id/'),
-('Bank Bengkulu', ARRAY['bankbengkulu.co.id'], 'https://www.bankbengkulu.co.id/'),
-('Bank Lampung', ARRAY['banklampung.co.id'], 'https://www.banklampung.co.id/'),
-('Bank Sumsel Babel', ARRAY['banksumselbabel.com'], 'https://www.banksumselbabel.com/'),
-('Bank Kalbar', ARRAY['bankkalbar.co.id'], 'https://www.bankkalbar.co.id/'),
-('Bank Kalteng', ARRAY['bankkalteng.co.id'], 'https://www.bankkalteng.co.id/'),
-('Bank Kalsel', ARRAY['bankkalsel.co.id'], 'https://www.bankkalsel.co.id/'),
-('Bank Kaltimtara', ARRAY['bankkaltimtara.co.id'], 'https://www.bankkaltimtara.co.id/'),
-('Bank Sulselbar', ARRAY['banksulselbar.co.id'], 'https://www.banksulselbar.co.id/'),
-('Bank Sulteng', ARRAY['banksulteng.co.id'], 'https://www.banksulteng.co.id/'),
-('Bank Sultra', ARRAY['banksultra.co.id'], 'https://www.banksultra.co.id/'),
-('Bank BSG', ARRAY['bankbsg.co.id'], 'https://www.bankbsg.co.id/'),
-('Bank Maluku Malut', ARRAY['bankmalukumalut.co.id'], 'https://www.bankmalukumalut.co.id/'),
-('Bank Papua', ARRAY['bankpapua.co.id'], 'https://www.bankpapua.co.id/'),
-('Bank Aceh Syariah', ARRAY['bankaceh.co.id'], 'https://www.bankaceh.co.id/'),
-('Bank NTB Syariah', ARRAY['bankntbsyariah.co.id'], 'https://www.bankntbsyariah.co.id/'),
-('Bank NTT', ARRAY['bankntt.co.id'], 'https://www.bankntt.co.id/'),
-('Bank BRK Syariah', ARRAY['bankrk.co.id'], 'https://www.bankrk.co.id/'),
-('Bank Banten', ARRAY['bankbanten.co.id'], 'https://www.bankbanten.co.id/'),
+-- External API results cache
+CREATE TABLE external_api_cache (
+    id VARCHAR(255) PRIMARY KEY,
+    cache_key VARCHAR(255) NOT NULL UNIQUE,
+    cache_data JSONB NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
 
--- Other Private Banks
-('Bank Mega', ARRAY['bankmega.com', 'megabank.co.id'], 'https://www.bankmega.com/'),
-('Bank Bukopin', ARRAY['bukopin.co.id', 'bankbukopin.co.id'], 'https://www.bukopin.co.id/'),
-('Bank Sinarmas', ARRAY['banksinarmas.com', 'sinarmas.co.id'], 'https://www.banksinarmas.com/'),
-('Bank Commonwealth', ARRAY['commbank.co.id'], 'https://www.commbank.co.id/'),
-('Bank BTPN', ARRAY['btpn.com', 'bankbtpn.com'], 'https://www.btpn.com/'),
-('Bank Artha Graha Internasional', ARRAY['arthagraha.com'], 'https://www.arthagraha.com/'),
-('Bank Bumi Arta', ARRAY['bankbumiarta.co.id'], 'https://www.bankbumiarta.co.id/'),
-('Bank Capital Indonesia', ARRAY['bankcapital.co.id'], 'https://www.bankcapital.co.id/'),
-('Bank Ganesha', ARRAY['bankganesha.co.id'], 'https://www.bankganesha.co.id/'),
-('Bank Mayapada Internasional', ARRAY['bankmayapada.com'], 'https://www.bankmayapada.com/'),
-('Bank Mestika Dharma', ARRAY['bankmestika.co.id'], 'https://www.bankmestika.co.id/'),
-('Bank MNC Internasional', ARRAY['mncbank.co.id'], 'https://www.mncbank.co.id/'),
-('Bank Nationalnobu', ARRAY['nobubank.com'], 'https://www.nobubank.com/'),
-('Bank Oke Indonesia', ARRAY['bankoke.co.id'], 'https://www.bankoke.co.id/'),
-('Bank Sahabat Sampoerna', ARRAY['sahabatsampoerna.com'], 'https://www.sahabatsampoerna.com/'),
-('Bank Victoria Internasional', ARRAY['bankvictoria.co.id'], 'https://www.bankvictoria.co.id/'),
-('Bank Woori Saudara', ARRAY['bankwoorisaudara.com'], 'https://www.bankwoorisaudara.com/'),
-('Bank Multiarta Sentosa', ARRAY['multimas.co.id'], 'https://www.multimas.co.id/'),
-('Bank Index Selindo', ARRAY['bankindex.co.id'], 'https://www.bankindex.co.id/'),
-('Bank Ina Perdana', ARRAY['inaperdana.co.id'], 'https://www.inaperdana.co.id/'),
-('Bank QNB Indonesia', ARRAY['qnb.co.id'], 'https://www.qnb.co.id/'),
-('Bank China Construction Bank Indonesia', ARRAY['id.ccb.com'], 'https://www.id.ccb.com/'),
-('Bank CTBC Indonesia', ARRAY['ctbcbank.co.id'], 'https://www.ctbcbank.co.id/'),
-('Bank ANZ Indonesia', ARRAY['anz.co.id'], 'https://www.anz.co.id/'),
-('Bank BNP Paribas Indonesia', ARRAY['bnpparibas.co.id'], 'https://www.bnpparibas.co.id/'),
-('Bank Hana Indonesia', ARRAY['hanabank.co.id'], 'https://www.hanabank.co.id/'),
-('Bank ICBC Indonesia', ARRAY['icbc.co.id'], 'https://www.icbc.co.id/'),
-('Bank IBK Indonesia', ARRAY['ibk.co.id'], 'https://www.ibk.co.id/'),
-('Bank J Trust Indonesia', ARRAY['jtrustbank.co.id'], 'https://www.jtrustbank.co.id/'),
-('Bank KB Indonesia', ARRAY['kbbukopin.co.id'], 'https://www.kbbukopin.co.id/'),
-('Bank Mizuho Indonesia', ARRAY['mizuhobank.co.id'], 'https://www.mizuhobank.co.id/'),
-('Bank Resona Perdania', ARRAY['resona.co.id'], 'https://www.resona.co.id/'),
-('Bank SBI Indonesia', ARRAY['sbm.co.id'], 'https://www.sbm.co.id/'),
-('Bank Shinhan Indonesia', ARRAY['shinhan.co.id'], 'https://www.shinhan.co.id/'),
-('Bank SMBC Indonesia', ARRAY['smbcbank.co.id'], 'https://www.smbcbank.co.id/'),
-('Bank of India Indonesia', ARRAY['bankofindia.co.id'], 'https://www.bankofindia.co.id/'),
-('Bank Maspion', ARRAY['bankmaspion.co.id'], 'https://www.bankmaspion.co.id/'),
-('Bank Amar Indonesia', ARRAY['amarbank.co.id'], 'https://www.amarbank.co.id/'),
-('Bank Allo Indonesia', ARRAY['allobank.com'], 'https://www.allobank.com/'),
-('Bank Krom Indonesia', ARRAY['krom.id'], 'https://www.krom.id/'),
-('Bank Saqu Indonesia', ARRAY['saqu.co.id'], 'https://www.saqu.co.id/'),
-('Bank Superbank Indonesia', ARRAY['superbank.co.id'], 'https://www.superbank.co.id/'),
-('Bank Mandiri Taspen', ARRAY['bankmtps.co.id'], 'https://www.bankmtps.co.id/'),
-('Bank Raya Indonesia', ARRAY['bankraya.co.id'], 'https://www.bankraya.co.id/'),
-('Bank Hibank Indonesia', ARRAY['hibank.co.id'], 'https://www.hibank.co.id/'),
-('Bank Nano Syariah', ARRAY['banknano.co.id'], 'https://www.banknano.co.id/'),
-('Bank Syariah Nasional', ARRAY['bsn.id'], 'https://www.bsn.id/'),
-('Bank BJB Syariah', ARRAY['bjbsyariah.co.id'], 'https://www.bjbsyariah.co.id/'),
+-- Rate limiting table
+CREATE TABLE rate_limits (
+    id VARCHAR(255) PRIMARY KEY,
+    identifier VARCHAR(255) NOT NULL, -- IP address or user ID
+    endpoint VARCHAR(255) NOT NULL,
+    request_count INTEGER NOT NULL DEFAULT 1,
+    window_start TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
 
--- E-wallets and Payment Platforms
-('GoPay', ARRAY['gopay.co.id', 'gojek.com'], 'https://www.gojek.com/gopay/'),
-('OVO', ARRAY['ovo.id'], 'https://www.ovo.id/'),
-('DANA', ARRAY['dana.id'], 'https://www.dana.id/'),
-('ShopeePay', ARRAY['shopeepay.co.id', 'shopee.co.id'], 'https://shopee.co.id/'),
-('LinkAja', ARRAY['linkaja.id'], 'https://www.linkaja.id/'),
-('Doku', ARRAY['doku.com'], 'https://www.doku.com/'),
-('Tokopedia', ARRAY['tokopedia.com'], 'https://www.tokopedia.com/'),
-('Bukalapak', ARRAY['bukalapak.com'], 'https://www.bukalapak.com/'),
-('Blibli', ARRAY['blibli.com'], 'https://www.blibli.com/'),
-('Lazada', ARRAY['lazada.co.id'], 'https://www.lazada.co.id/'),
-('JD.ID', ARRAY['jd.id'], 'https://www.jd.id/'),
-('Grab', ARRAY['grab.com'], 'https://www.grab.com/');
+-- Create indexes for performance
+CREATE INDEX idx_valid_institutions_domains ON valid_institutions USING GIN(official_domains);
+CREATE INDEX idx_valid_institutions_name ON valid_institutions(name);
+
+CREATE INDEX idx_scan_results_original_url ON scan_results(original_url);
+CREATE INDEX idx_scan_results_verdict ON scan_results(verdict);
+CREATE INDEX idx_scan_results_created_at ON scan_results(created_at);
+CREATE INDEX idx_scan_results_updated_at ON scan_results(updated_at);
+
+CREATE INDEX idx_typosquatting_original ON typosquatting_data(original_domain);
+CREATE INDEX idx_typosquatting_typo ON typosquatting_data(typo_domain);
+CREATE INDEX idx_typosquatting_similarity ON typosquatting_data(similarity_score DESC);
+
+CREATE INDEX idx_url_redirects_original ON url_redirects(md5(original_url));
+CREATE INDEX idx_url_redirects_final ON url_redirects(md5(final_url));
+
+CREATE INDEX idx_external_api_cache_key ON external_api_cache(cache_key);
+CREATE INDEX idx_external_api_cache_expires ON external_api_cache(expires_at);
+
+CREATE INDEX idx_rate_limits_identifier ON rate_limits(identifier);
+CREATE INDEX idx_rate_limits_endpoint ON rate_limits(endpoint);
+CREATE INDEX idx_rate_limits_window ON rate_limits(identifier, endpoint, window_start);
+
+-- Create update timestamp trigger function
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = CURRENT_TIMESTAMP;
+    RETURN NEW;
+END;
+$$ language 'plpgsql';
+
+-- Create triggers for updated_at columns
+CREATE TRIGGER update_valid_institutions_updated_at
+    BEFORE UPDATE ON valid_institutions
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+
+CREATE TRIGGER update_scan_results_updated_at
+    BEFORE UPDATE ON scan_results
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();

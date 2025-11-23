@@ -42,6 +42,13 @@ services:
       MAX_REDIRECTS: 10
       VIRUSTOTAL_API_KEY: ""
       GOOGLE_SAFEBROWSING_API_KEY: ""
+      CHROME_BIN: /usr/bin/google-chrome-stable
+      DISPLAY: ":99"
+    shm_size: 2gb
+    security_opt:
+      - seccomp:unconfined
+    cap_add:
+      - SYS_ADMIN
     depends_on:
       postgres:
         condition: service_healthy

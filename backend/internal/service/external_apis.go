@@ -7,88 +7,31 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/scam-buster/backend/internal/dto"
 )
 
 type VirusTotalService interface {
-	ScanURL(ctx context.Context, url string) (*dto.VirusTotalResult, error)
+	CheckURL(ctx context.Context, url string) (*dto.VirusTotalResult, error)
 }
 
-type GoogleSafeBrowsingService interface {
-	CheckURL(ctx context.Context, url string) (*dto.GoogleSafeBrowsingResult, error)
+type SafeBrowsingService interface {
+	CheckURL(ctx context.Context, url string) (*dto.SafeBrowsingResult, error)
 }
 
 type virusTotalService struct {
-	apiKey      string
-	httpClient  *http.Client
-	rateLimiter *vtRateLimiter
-}
-
-type googleSafeBrowsingService struct {
 	apiKey     string
 	httpClient *http.Client
 }
 
-type vtRateLimiter struct {
-	mu                sync.Mutex
-	requestsPerMinute int
-	requestsPerDay    int
-	minuteRequests    []time.Time
-	dailyRequests     []time.Time
-}
-
-func newVTRateLimiter() *vtRateLimiter {
-	return &vtRateLimiter{
-		requestsPerMinute: 4,
-		requestsPerDay:    500,
-		minuteRequests:    make([]time.Time, 0),
-		dailyRequests:     make([]time.Time, 0),
-	}
-}
-
-func (r *vtRateLimiter) canMakeRequest() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	now := time.Now()
-	oneMinuteAgo := now.Add(-1 * time.Minute)
-	oneDayAgo := now.Add(-24 * time.Hour)
-
-	r.minuteRequests = r.filterRequests(r.minuteRequests, oneMinuteAgo)
-	r.dailyRequests = r.filterRequests(r.dailyRequests, oneDayAgo)
-
-	if len(r.minuteRequests) >= r.requestsPerMinute {
-		return false
-	}
-	if len(r.dailyRequests) >= r.requestsPerDay {
-		return false
-	}
-
-	return true
-}
-
-func (r *vtRateLimiter) recordRequest() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	now := time.Now()
-	r.minuteRequests = append(r.minuteRequests, now)
-	r.dailyRequests = append(r.dailyRequests, now)
-}
-
-func (r *vtRateLimiter) filterRequests(requests []time.Time, cutoff time.Time) []time.Time {
-	filtered := make([]time.Time, 0)
-	for _, t := range requests {
-		if t.After(cutoff) {
-			filtered = append(filtered, t)
-		}
-	}
-	return filtered
+type safeBrowsingService struct {
+	apiKey     string
+	httpClient *http.Client
 }
 
 func NewVirusTotalService(apiKey string) VirusTotalService {
@@ -97,12 +40,11 @@ func NewVirusTotalService(apiKey string) VirusTotalService {
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
-		rateLimiter: newVTRateLimiter(),
 	}
 }
 
-func NewGoogleSafeBrowsingService(apiKey string) GoogleSafeBrowsingService {
-	return &googleSafeBrowsingService{
+func NewSafeBrowsingService(apiKey string) SafeBrowsingService {
+	return &safeBrowsingService{
 		apiKey: apiKey,
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
@@ -110,7 +52,7 @@ func NewGoogleSafeBrowsingService(apiKey string) GoogleSafeBrowsingService {
 	}
 }
 
-func (s *virusTotalService) ScanURL(ctx context.Context, targetURL string) (*dto.VirusTotalResult, error) {
+func (s *virusTotalService) CheckURL(ctx context.Context, targetURL string) (*dto.VirusTotalResult, error) {
 	if s.apiKey == "" {
 		return &dto.VirusTotalResult{
 			Status: "skipped",
@@ -118,28 +60,7 @@ func (s *virusTotalService) ScanURL(ctx context.Context, targetURL string) (*dto
 		}, nil
 	}
 
-	if !s.rateLimiter.canMakeRequest() {
-		return &dto.VirusTotalResult{
-			Status: "rate_limited",
-			Reason: "VirusTotal rate limit reached (4 req/min, 500 req/day)",
-		}, nil
-	}
-
 	urlID := base64.RawURLEncoding.EncodeToString([]byte(targetURL))
-
-	report, err := s.getURLReport(ctx, urlID)
-	if err != nil {
-		s.rateLimiter.recordRequest()
-		return nil, fmt.Errorf("virustotal: failed to get URL report: %w", err)
-	}
-
-	s.rateLimiter.recordRequest()
-
-	result := s.buildResult(report)
-	return result, nil
-}
-
-func (s *virusTotalService) getURLReport(ctx context.Context, urlID string) (*dto.VirusTotalURLReportResponse, error) {
 	endpoint := fmt.Sprintf("https://www.virustotal.com/api/v3/urls/%s", urlID)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
@@ -162,19 +83,18 @@ func (s *virusTotalService) getURLReport(ctx context.Context, urlID string) (*dt
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
-		decodedURLBytes, err := base64.RawURLEncoding.DecodeString(urlID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode URL ID: %w", err)
+		// URL not yet scanned, submit it
+		if err := s.submitURL(ctx, targetURL); err != nil {
+			log.Printf("Failed to submit URL to VirusTotal: %v", err)
 		}
-		return s.submitURLForScanning(ctx, string(decodedURLBytes))
+		return &dto.VirusTotalResult{
+			Status:  "pending",
+			Message: "URL submitted for analysis",
+		}, nil
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		var vtErr dto.VirusTotalError
-		if json.Unmarshal(body, &vtErr) == nil && vtErr.Error.Message != "" {
-			return nil, fmt.Errorf("API error [%d]: %s", resp.StatusCode, vtErr.Error.Message)
-		}
-		return nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
 	}
 
 	var report dto.VirusTotalURLReportResponse
@@ -182,57 +102,39 @@ func (s *virusTotalService) getURLReport(ctx context.Context, urlID string) (*dt
 		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
 
-	return &report, nil
+	return s.buildVTResult(&report), nil
 }
 
-func (s *virusTotalService) submitURLForScanning(ctx context.Context, targetURL string) (*dto.VirusTotalURLReportResponse, error) {
+func (s *virusTotalService) submitURL(ctx context.Context, targetURL string) error {
 	endpoint := "https://www.virustotal.com/api/v3/urls"
 
 	formData := url.Values{}
 	formData.Set("url", targetURL)
 
-	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewBufferString(formData.Encode()))
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(formData.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create scan request: %w", err)
+		return err
 	}
 
 	req.Header.Set("x-apikey", s.apiKey)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("scan request failed: %w", err)
+		return err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read scan response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("scan API returned status %d: %s", resp.StatusCode, string(body))
-	}
-
-	return nil, nil
+	return nil
 }
 
-func (s *virusTotalService) buildResult(report *dto.VirusTotalURLReportResponse) *dto.VirusTotalResult {
-	if report == nil {
-		return &dto.VirusTotalResult{
-			Status:  "pending",
-			Message: "URL submitted for analysis, report not yet available",
-		}
-	}
-
+func (s *virusTotalService) buildVTResult(report *dto.VirusTotalURLReportResponse) *dto.VirusTotalResult {
 	stats := report.Data.Attributes.LastAnalysisStats
 	total := stats.Harmless + stats.Malicious + stats.Suspicious + stats.Undetected + stats.Timeout
 
 	positiveEngines := make([]string, 0)
-
 	for name, result := range report.Data.Attributes.LastAnalysisResults {
-		if result.Category == dto.VirusTotalCategoryMalicious || result.Category == dto.VirusTotalCategorySuspicious {
+		if result.Category == "malicious" || result.Category == "suspicious" {
 			positiveEngines = append(positiveEngines, name)
 		}
 	}
@@ -247,42 +149,37 @@ func (s *virusTotalService) buildResult(report *dto.VirusTotalURLReportResponse)
 		Suspicious:      stats.Suspicious,
 		Harmless:        stats.Harmless,
 		Undetected:      stats.Undetected,
-		Timeout:         stats.Timeout,
-		ScanDate:        time.Unix(report.Data.Attributes.LastAnalysisDate, 0).UTC().Format(time.RFC3339),
-		FirstSubmission: time.Unix(report.Data.Attributes.FirstSubmissionDate, 0).UTC().Format(time.RFC3339),
-		TimesSubmitted:  report.Data.Attributes.TimesSubmitted,
-		Reputation:      report.Data.Attributes.Reputation,
+		ScanDate:        time.Unix(report.Data.Attributes.LastAnalysisDate, 0).Format(time.RFC3339),
 		PositiveEngines: positiveEngines,
-		Categories:      report.Data.Attributes.Categories,
-		Permalink:       report.Data.Links.Self,
+		Reputation:      report.Data.Attributes.Reputation,
 	}
 }
 
-func (s *googleSafeBrowsingService) CheckURL(ctx context.Context, targetURL string) (*dto.GoogleSafeBrowsingResult, error) {
+func (s *safeBrowsingService) CheckURL(ctx context.Context, targetURL string) (*dto.SafeBrowsingResult, error) {
 	if s.apiKey == "" {
-		return &dto.GoogleSafeBrowsingResult{
+		return &dto.SafeBrowsingResult{
 			Status: "skipped",
-			Reason: "Google Safe Browsing API key not configured",
+			Reason: "Safe Browsing API key not configured",
 		}, nil
 	}
 
 	endpoint := fmt.Sprintf("https://safebrowsing.googleapis.com/v4/threatMatches:find?key=%s", s.apiKey)
 
-	requestBody := dto.GoogleSafeBrowsingRequest{
-		Client: dto.GSBClient{
+	requestBody := dto.SafeBrowsingRequest{
+		Client: dto.SafeBrowsingClient{
 			ClientID:      "scam-buster",
 			ClientVersion: "1.0.0",
 		},
-		ThreatInfo: dto.GSBThreatInfo{
+		ThreatInfo: dto.SafeBrowsingThreatInfo{
 			ThreatTypes: []string{
-				dto.GSBThreatTypeMalware,
-				dto.GSBThreatTypeSocialEngineering,
-				dto.GSBThreatTypeUnwantedSoftware,
-				dto.GSBThreatTypePotentiallyHarmfulApp,
+				"MALWARE",
+				"SOCIAL_ENGINEERING",
+				"UNWANTED_SOFTWARE",
+				"POTENTIALLY_HARMFUL_APPLICATION",
 			},
-			PlatformTypes:    []string{dto.GSBPlatformTypeAny},
-			ThreatEntryTypes: []string{dto.GSBThreatEntryTypeURL},
-			ThreatEntries: []dto.GSBThreat{
+			PlatformTypes:    []string{"ANY_PLATFORM"},
+			ThreatEntryTypes: []string{"URL"},
+			ThreatEntries: []dto.SafeBrowsingThreatEntry{
 				{URL: targetURL},
 			},
 		},
@@ -290,71 +187,56 @@ func (s *googleSafeBrowsingService) CheckURL(ctx context.Context, targetURL stri
 
 	jsonData, err := json.Marshal(requestBody)
 	if err != nil {
-		return nil, fmt.Errorf("google safe browsing: failed to marshal request: %w", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return nil, fmt.Errorf("google safe browsing: failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("google safe browsing: request failed: %w", err)
+		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("google safe browsing: failed to read response: %w", err)
+		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("google safe browsing: API returned status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
 	}
 
-	var apiResponse dto.GoogleSafeBrowsingResponse
+	var apiResponse dto.SafeBrowsingResponse
 	if err := json.Unmarshal(body, &apiResponse); err != nil {
-		return nil, fmt.Errorf("google safe browsing: failed to parse response: %w", err)
+		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
 
-	return s.buildGSBResult(targetURL, &apiResponse), nil
+	return s.buildSBResult(targetURL, &apiResponse), nil
 }
 
-func (s *googleSafeBrowsingService) buildGSBResult(targetURL string, response *dto.GoogleSafeBrowsingResponse) *dto.GoogleSafeBrowsingResult {
+func (s *safeBrowsingService) buildSBResult(targetURL string, response *dto.SafeBrowsingResponse) *dto.SafeBrowsingResult {
 	isSafe := len(response.Matches) == 0
-	threats := make([]string, 0, len(response.Matches))
-	threatDetails := make([]dto.GSBThreatDetail, 0, len(response.Matches))
 
+	matches := make([]dto.SafeBrowsingMatch, 0, len(response.Matches))
 	for _, match := range response.Matches {
-		threats = append(threats, match.ThreatType)
-
-		detail := dto.GSBThreatDetail{
-			ThreatType:    match.ThreatType,
-			Platform:      match.PlatformType,
-			EntryType:     match.ThreatEntryType,
-			CacheDuration: match.CacheDuration,
-		}
-
-		if len(match.ThreatEntryMetadata.Entries) > 0 {
-			metadata := make(map[string]string)
-			for _, entry := range match.ThreatEntryMetadata.Entries {
-				metadata[entry.Key] = entry.Value
-			}
-			detail.Metadata = metadata
-		}
-
-		threatDetails = append(threatDetails, detail)
+		matches = append(matches, dto.SafeBrowsingMatch{
+			ThreatType:      match.ThreatType,
+			PlatformType:    match.PlatformType,
+			ThreatEntryType: match.ThreatEntryType,
+			CacheDuration:   match.CacheDuration,
+		})
 	}
 
-	return &dto.GoogleSafeBrowsingResult{
-		Status:        "completed",
-		IsSafe:        isSafe,
-		URL:           targetURL,
-		Threats:       threats,
-		ThreatCount:   len(threats),
-		ThreatDetails: threatDetails,
-		CheckedAt:     time.Now().UTC().Format(time.RFC3339),
+	return &dto.SafeBrowsingResult{
+		Status:    "completed",
+		IsSafe:    isSafe,
+		URL:       targetURL,
+		Matches:   matches,
+		CheckedAt: time.Now().Format(time.RFC3339),
 	}
 }

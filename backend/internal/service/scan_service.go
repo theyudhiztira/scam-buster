@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -11,27 +12,26 @@ import (
 	"github.com/scam-buster/backend/internal/dto"
 	"github.com/scam-buster/backend/internal/models"
 	"github.com/scam-buster/backend/internal/repository"
-	"github.com/scam-buster/backend/internal/utils"
-	"gorm.io/gorm"
+	"gorm.io/datatypes"
 )
 
 type ScanRequest struct {
-	URL string `json:"url" validate:"required,url"`
+	URL string `json:"url" binding:"required"`
 }
 
 type ScanResponse struct {
-	ID                 uuid.UUID                     `json:"id"`
-	OriginalURL        string                        `json:"original_url"`
-	FinalURL           string                        `json:"final_url"`
-	Verdict            models.VerdictType            `json:"verdict"`
-	RiskScore          int                           `json:"risk_score"`
-	ScanCount          int                           `json:"scan_count"`
-	TyposquattingCheck *TyposquattingResult          `json:"typosquatting_check,omitempty"`
-	VTData             *dto.VirusTotalResult         `json:"vt_data,omitempty"`
-	GSBData            *dto.GoogleSafeBrowsingResult `json:"gsb_data,omitempty"`
-	FromCache          bool                          `json:"from_cache"`
-	CreatedAt          time.Time                     `json:"created_at"`
-	UpdatedAt          time.Time                     `json:"updated_at"`
+	ID                 string                   `json:"id"`
+	OriginalURL        string                   `json:"original_url"`
+	FinalURL           string                   `json:"final_url"`
+	Verdict            string                   `json:"verdict"`
+	RiskScore          int                      `json:"risk_score"`
+	ScanCount          int                      `json:"scan_count"`
+	TyposquattingCheck *dto.TyposquattingResult `json:"typosquatting_check,omitempty"`
+	VTData             *dto.VirusTotalResult    `json:"virustotal_data,omitempty"`
+	GSBData            *dto.SafeBrowsingResult  `json:"safe_browsing_data,omitempty"`
+	FromCache          bool                     `json:"from_cache"`
+	CreatedAt          time.Time                `json:"created_at"`
+	UpdatedAt          time.Time                `json:"updated_at"`
 }
 
 type ScanService interface {
@@ -43,7 +43,7 @@ type scanService struct {
 	typosquatting TyposquattingService
 	redirect      RedirectService
 	virusTotal    VirusTotalService
-	safeBrowsing  GoogleSafeBrowsingService
+	safeBrowsing  SafeBrowsingService
 	cacheTTLHours int
 	maxRedirects  int
 }
@@ -53,19 +53,12 @@ type ScanServiceConfig struct {
 	TyposquattingService TyposquattingService
 	RedirectService      RedirectService
 	VirusTotalService    VirusTotalService
-	SafeBrowsingService  GoogleSafeBrowsingService
+	SafeBrowsingService  SafeBrowsingService
 	CacheTTLHours        int
 	MaxRedirects         int
 }
 
 func NewScanService(config *ScanServiceConfig) ScanService {
-	if config.CacheTTLHours == 0 {
-		config.CacheTTLHours = 24
-	}
-	if config.MaxRedirects == 0 {
-		config.MaxRedirects = 10
-	}
-
 	return &scanService{
 		repo:          config.Repo,
 		typosquatting: config.TyposquattingService,
@@ -78,287 +71,231 @@ func NewScanService(config *ScanServiceConfig) ScanService {
 }
 
 func (s *scanService) ScanURL(ctx context.Context, req *ScanRequest) (*ScanResponse, error) {
-	normalizedURL, err := utils.NormalizeURL(req.URL)
+	log.Printf("Scanning URL: %s", req.URL)
+
+	// Check cache first
+	if cached, err := s.checkCache(req.URL); err == nil && cached != nil {
+		log.Printf("Cache hit for: %s", req.URL)
+		s.incrementScanCountAsync(cached.ID)
+		return s.buildResponse(cached, true), nil
+	}
+
+	// Perform live scan
+	result, err := s.performLiveScan(ctx, req.URL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to normalize URL: %w", err)
+		return nil, fmt.Errorf("scan failed: %w", err)
 	}
 
-	urlHash := utils.HashURL(normalizedURL)
-
-	cachedResult, err := s.checkCache(ctx, urlHash)
-	if err != nil && err != gorm.ErrRecordNotFound {
-		return nil, fmt.Errorf("cache lookup failed: %w", err)
-	}
-
-	if cachedResult != nil {
-		go s.incrementScanCountAsync(urlHash)
-
-		return s.buildResponse(cachedResult, true), nil
-	}
-
-	liveResult, err := s.performLiveScan(ctx, normalizedURL, urlHash)
-	if err != nil {
-		return nil, fmt.Errorf("live scan failed: %w", err)
-	}
-
-	return s.buildResponse(liveResult, false), nil
+	log.Printf("Scan completed: %s -> %s (verdict: %s)", req.URL, result.FinalURL, result.Verdict)
+	return s.buildResponse(result, false), nil
 }
 
-func (s *scanService) checkCache(ctx context.Context, urlHash string) (*models.ScanResult, error) {
-	result, err := s.repo.GetScanResultByHash(ctx, urlHash)
-	if err != nil {
-		return nil, err
-	}
-
-	cutoffTime := time.Now().Add(-time.Duration(s.cacheTTLHours) * time.Hour)
-	if result.UpdatedAt.Before(cutoffTime) {
-		return nil, gorm.ErrRecordNotFound
-	}
-
-	return result, nil
+func (s *scanService) checkCache(url string) (*models.ScanResult, error) {
+	cutoff := time.Now().Add(-time.Duration(s.cacheTTLHours) * time.Hour)
+	return s.repo.GetRecentScan(url, cutoff)
 }
 
-func (s *scanService) performLiveScan(ctx context.Context, normalizedURL, urlHash string) (*models.ScanResult, error) {
-	finalURL, err := s.redirect.UnfurlRedirects(ctx, normalizedURL, s.maxRedirects)
+func (s *scanService) performLiveScan(ctx context.Context, originalURL string) (*models.ScanResult, error) {
+	// Get final URL through redirect chain
+	finalURL, err := s.redirect.UnfurlRedirects(ctx, originalURL, s.maxRedirects)
 	if err != nil {
-		finalURL = normalizedURL
+		log.Printf("Redirect check failed: %v", err)
+		finalURL = originalURL // Use original if redirect fails
 	}
 
-	domain, err := utils.ExtractDomain(finalURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to extract domain: %w", err)
-	}
-
-	typoCheck, err := s.typosquatting.CheckTyposquatting(ctx, domain)
-	if err != nil {
-		return nil, fmt.Errorf("typosquatting check failed: %w", err)
-	}
-
+	// Run all checks in parallel
 	type apiResults struct {
 		mu      sync.Mutex
 		vtData  *dto.VirusTotalResult
-		gsbData *dto.GoogleSafeBrowsingResult
+		gsbData *dto.SafeBrowsingResult
 	}
 
 	results := &apiResults{}
 	var wg sync.WaitGroup
-	wg.Add(2)
 
+	// VirusTotal check
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		data, err := s.virusTotal.ScanURL(ctx, finalURL)
-		results.mu.Lock()
-		defer results.mu.Unlock()
-		if err != nil {
-			results.vtData = &dto.VirusTotalResult{
-				Status: "error",
-				Error:  err.Error(),
-			}
-		} else {
-			results.vtData = data
+		if vtResult, err := s.virusTotal.CheckURL(ctx, finalURL); err == nil {
+			results.mu.Lock()
+			results.vtData = vtResult
+			results.mu.Unlock()
 		}
 	}()
 
+	// Google Safe Browsing check
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		data, err := s.safeBrowsing.CheckURL(ctx, finalURL)
-		results.mu.Lock()
-		defer results.mu.Unlock()
-		if err != nil {
-			results.gsbData = &dto.GoogleSafeBrowsingResult{
-				Status: "error",
-				Error:  err.Error(),
-			}
-		} else {
-			results.gsbData = data
+		if gsbResult, err := s.safeBrowsing.CheckURL(ctx, finalURL); err == nil {
+			results.mu.Lock()
+			results.gsbData = gsbResult
+			results.mu.Unlock()
 		}
 	}()
+
+	// Typosquatting check (synchronous)
+	typoResult, _ := s.typosquatting.CheckTyposquatting(finalURL)
 
 	wg.Wait()
 
-	wasRedirected := normalizedURL != finalURL
-	verdict, riskScore := s.calculateVerdict(typoCheck, results.vtData, results.gsbData, wasRedirected)
+	// Calculate verdict and risk score
+	verdict, riskScore := s.calculateVerdict(results.vtData, results.gsbData, typoResult)
 
-	result := &models.ScanResult{
-		ID:                uuid.New(),
-		URLHash:           urlHash,
-		OriginalURL:       normalizedURL,
-		FinalURL:          finalURL,
-		Verdict:           verdict,
-		RiskScore:         riskScore,
-		TyposquattingData: dtoToJSONB(typoCheck),
-		VTData:            dtoToJSONB(results.vtData),
-		GSBData:           dtoToJSONB(results.gsbData),
-		ScanCount:         1,
+	// Generate UUID for the scan result
+	generatedID := uuid.New().String()
+	log.Printf("DEBUG: Generated UUID for scan result: %s", generatedID)
+
+	// Save to database
+	scanResult := &models.ScanResult{
+		ID:                 generatedID,
+		OriginalURL:        originalURL,
+		FinalURL:           finalURL,
+		Verdict:            verdict,
+		RiskScore:          riskScore,
+		ScanCount:          1,
+		TyposquattingCheck: dtoToJSONB(typoResult),
+		VTData:             dtoToJSONB(results.vtData),
+		GSBData:            dtoToJSONB(results.gsbData),
+		CreatedAt:          time.Now(),
+		UpdatedAt:          time.Now(),
 	}
 
-	if err := s.repo.CreateScanResult(ctx, result); err != nil {
+	log.Printf("DEBUG: ScanResult before saving - ID: '%s', OriginalURL: '%s'", scanResult.ID, scanResult.OriginalURL)
+
+	if err := s.repo.CreateScanResult(scanResult); err != nil {
+		log.Printf("DEBUG: Error saving scan result: %v", err)
 		return nil, fmt.Errorf("failed to save scan result: %w", err)
 	}
 
-	return result, nil
+	log.Printf("DEBUG: ScanResult after saving - ID: '%s', OriginalURL: '%s'", scanResult.ID, scanResult.OriginalURL)
+
+	return scanResult, nil
 }
 
-func (s *scanService) calculateVerdict(typoCheck *TyposquattingResult, vtData *dto.VirusTotalResult, gsbData *dto.GoogleSafeBrowsingResult, wasRedirected bool) (models.VerdictType, int) {
+func (s *scanService) calculateVerdict(vtData *dto.VirusTotalResult, gsbData *dto.SafeBrowsingResult, typoData *dto.TyposquattingResult) (string, int) {
 	riskScore := 0
-	verdict := models.VerdictUnknown
+	reasons := []string{}
 
-	if typoCheck != nil {
-		riskScore += typoCheck.DomainRiskScore
+	// VirusTotal analysis
+	if vtData != nil && vtData.Positives > 0 {
+		vtRisk := (vtData.Positives * 100) / vtData.Total
+		riskScore += vtRisk
+		if vtRisk > 10 {
+			reasons = append(reasons, "detected by security engines")
+		}
+	}
 
-		if typoCheck.IsSuspicious {
-			if typoCheck.SimilarityScore >= SimilarityThresholdHigh {
+	// Google Safe Browsing analysis
+	if gsbData != nil && len(gsbData.Matches) > 0 {
+		for _, match := range gsbData.Matches {
+			switch match.ThreatType {
+			case "MALWARE":
+				riskScore += 80
+				reasons = append(reasons, "contains malware")
+			case "SOCIAL_ENGINEERING":
+				riskScore += 70
+				reasons = append(reasons, "social engineering")
+			case "UNWANTED_SOFTWARE":
+				riskScore += 60
+				reasons = append(reasons, "unwanted software")
+			case "POTENTIALLY_HARMFUL_APPLICATION":
 				riskScore += 50
-			} else if typoCheck.SimilarityScore >= SimilarityThresholdMedium {
-				riskScore += 30
-			} else if typoCheck.SimilarityScore > 0 {
-				riskScore += 15
+				reasons = append(reasons, "potentially harmful")
 			}
 		}
 	}
 
-	if wasRedirected {
-		riskScore += 10
-	}
-
-	if vtData != nil && vtData.Status == "completed" {
-		if vtData.Positives > 0 {
-			riskScore += vtData.Malicious * 5
-			riskScore += vtData.Suspicious * 3
-
-			if vtData.Malicious >= 10 {
-				riskScore += 40
-			} else if vtData.Malicious >= 5 {
-				riskScore += 30
-			} else if vtData.Malicious >= 1 {
-				riskScore += 20
-			}
-
-			if len(vtData.PositiveEngines) > 0 {
-				riskScore += 15
-			}
+	// Typosquatting analysis
+	if typoData != nil {
+		if typoData.IsSuspicious {
+			riskScore += 30
+			reasons = append(reasons, "potential typosquatting")
+		}
+		if typoData.SimilarityScore > 80 {
+			riskScore += 20
 		}
 	}
 
-	if gsbData != nil && gsbData.Status == "completed" {
-		if !gsbData.IsSafe {
-			if len(gsbData.Threats) > 0 {
-				for _, threat := range gsbData.Threats {
-					switch threat {
-					case "MALWARE":
-						riskScore += 40
-					case "SOCIAL_ENGINEERING":
-						riskScore += 70
-					case "UNWANTED_SOFTWARE":
-						riskScore += 30
-					case "POTENTIALLY_HARMFUL_APPLICATION":
-						riskScore += 25
-					default:
-						riskScore += 20
-					}
-				}
-			} else {
-				riskScore += 35
-			}
-		}
-	}
-
-	if typoCheck != nil && typoCheck.SimilarityScore == 1.0 && typoCheck.DomainRiskScore == 0 {
-		verdict = models.VerdictSafe
-		if wasRedirected {
-			riskScore = 0
-		}
-	} else if riskScore >= 70 {
-		verdict = models.VerdictMalicious
-	} else if riskScore >= 40 {
-		verdict = models.VerdictSuspicious
-	} else if riskScore >= 20 {
-		verdict = models.VerdictUnknown
-	} else if riskScore > 0 && riskScore < 20 {
-		verdict = models.VerdictUnknown
-	}
-
+	// Cap risk score at 100
 	if riskScore > 100 {
 		riskScore = 100
+	}
+
+	// Determine verdict
+	verdict := "SAFE"
+	if riskScore >= 70 {
+		verdict = "MALICIOUS"
+	} else if riskScore >= 40 {
+		verdict = "SUSPICIOUS"
 	}
 
 	return verdict, riskScore
 }
 
 func (s *scanService) buildResponse(result *models.ScanResult, fromCache bool) *ScanResponse {
-	var vtData *dto.VirusTotalResult
-	var gsbData *dto.GoogleSafeBrowsingResult
-	var typoData *TyposquattingResult
+	response := &ScanResponse{
+		ID:          result.ID,
+		OriginalURL: result.OriginalURL,
+		FinalURL:    result.FinalURL,
+		Verdict:     result.Verdict,
+		RiskScore:   result.RiskScore,
+		ScanCount:   result.ScanCount,
+		FromCache:   fromCache,
+		CreatedAt:   result.CreatedAt,
+		UpdatedAt:   result.UpdatedAt,
+	}
 
+	// Convert JSONB to DTOs
 	if result.VTData != nil {
-		vtData = jsonbToVTResult(result.VTData)
+		response.VTData = jsonbToVTResult(result.VTData)
 	}
-
 	if result.GSBData != nil {
-		gsbData = jsonbToGSBResult(result.GSBData)
+		response.GSBData = jsonbToGSBResult(result.GSBData)
+	}
+	if result.TyposquattingCheck != nil {
+		response.TyposquattingCheck = jsonbToTypoResult(result.TyposquattingCheck)
 	}
 
-	if result.TyposquattingData != nil {
-		typoData = jsonbToTypoResult(result.TyposquattingData)
-	}
-
-	return &ScanResponse{
-		ID:                 result.ID,
-		OriginalURL:        result.OriginalURL,
-		FinalURL:           result.FinalURL,
-		Verdict:            result.Verdict,
-		RiskScore:          result.RiskScore,
-		ScanCount:          result.ScanCount,
-		TyposquattingCheck: typoData,
-		VTData:             vtData,
-		GSBData:            gsbData,
-		FromCache:          fromCache,
-		CreatedAt:          result.CreatedAt,
-		UpdatedAt:          result.UpdatedAt,
-	}
+	return response
 }
 
-func dtoToJSONB(v interface{}) models.JSONB {
-	if v == nil {
+func dtoToJSONB(data interface{}) datatypes.JSON {
+	if data == nil {
 		return nil
 	}
-	data, _ := json.Marshal(v)
-	var result models.JSONB
-	json.Unmarshal(data, &result)
-	return result
+	jsonData, _ := json.Marshal(data)
+	return datatypes.JSON(jsonData)
 }
 
-func jsonbToVTResult(j models.JSONB) *dto.VirusTotalResult {
-	if j == nil {
+func jsonbToVTResult(data datatypes.JSON) *dto.VirusTotalResult {
+	if data == nil {
 		return nil
 	}
-	data, _ := json.Marshal(j)
 	var result dto.VirusTotalResult
-	json.Unmarshal(data, &result)
+	json.Unmarshal([]byte(data), &result)
 	return &result
 }
 
-func jsonbToGSBResult(jsonb models.JSONB) *dto.GoogleSafeBrowsingResult {
-	if jsonb == nil {
+func jsonbToGSBResult(data datatypes.JSON) *dto.SafeBrowsingResult {
+	if data == nil {
 		return nil
 	}
-	data, _ := json.Marshal(jsonb)
-	var result dto.GoogleSafeBrowsingResult
-	json.Unmarshal(data, &result)
+	var result dto.SafeBrowsingResult
+	json.Unmarshal([]byte(data), &result)
 	return &result
 }
 
-func jsonbToTypoResult(jsonb models.JSONB) *TyposquattingResult {
-	if jsonb == nil {
+func jsonbToTypoResult(data datatypes.JSON) *dto.TyposquattingResult {
+	if data == nil {
 		return nil
 	}
-	data, _ := json.Marshal(jsonb)
-	var result TyposquattingResult
-	json.Unmarshal(data, &result)
+	var result dto.TyposquattingResult
+	json.Unmarshal([]byte(data), &result)
 	return &result
 }
 
-func (s *scanService) incrementScanCountAsync(urlHash string) {
-	ctx := context.Background()
-	_ = s.repo.IncrementScanCount(ctx, urlHash)
+func (s *scanService) incrementScanCountAsync(scanID string) {
+	go s.repo.IncrementScanCount(scanID)
 }

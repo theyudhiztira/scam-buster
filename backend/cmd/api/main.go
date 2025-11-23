@@ -20,15 +20,14 @@ import (
 func main() {
 	config := utils.LoadConfig()
 
-	log.Println("Running database migrations...")
 	migrationRunner := utils.NewMigrationRunner(&config.Database, "./migrations")
 	if err := migrationRunner.Up(); err != nil {
-		log.Fatalf("Failed to run migrations: %v", err)
+		log.Fatalf("Migration failed: %v", err)
 	}
 
 	db, err := utils.ConnectDatabase(&config.Database)
 	if err != nil {
-		log.Fatalf("Failed to connect to database: %v", err)
+		log.Fatalf("Database connection failed: %v", err)
 	}
 
 	repo := repository.NewRepository(db)
@@ -36,7 +35,7 @@ func main() {
 	typosquattingService := service.NewTyposquattingService(repo)
 	redirectService := service.NewRedirectService()
 	vtService := service.NewVirusTotalService(config.API.VirusTotalKey)
-	gsbService := service.NewGoogleSafeBrowsingService(config.API.SafeBrowsingKey)
+	gsbService := service.NewSafeBrowsingService(config.API.SafeBrowsingKey)
 
 	scanService := service.NewScanService(&service.ScanServiceConfig{
 		Repo:                 repo,
@@ -78,9 +77,9 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("Starting Scam Buster API server on port %s", config.Server.Port)
+		log.Printf("Server starting on port %s", config.Server.Port)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Failed to start server: %v", err)
+			log.Fatalf("Server start failed: %v", err)
 		}
 	}()
 
@@ -88,13 +87,13 @@ func main() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	log.Println("Shutting down server...")
+	log.Println("Server shutting down...")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatalf("Server forced to shutdown: %v", err)
+		log.Fatalf("Shutdown failed: %v", err)
 	}
 
 	rateLimiter.Stop()
@@ -104,7 +103,7 @@ func main() {
 		sqlDB.Close()
 	}
 
-	log.Println("Server exited gracefully")
+	log.Println("Server stopped")
 }
 
 func corsMiddleware() gin.HandlerFunc {

@@ -1,10 +1,11 @@
 package service
 
 import (
-	"context"
+	"log"
 	"regexp"
 	"strings"
 
+	"github.com/scam-buster/backend/internal/dto"
 	"github.com/scam-buster/backend/internal/models"
 	"github.com/scam-buster/backend/internal/repository"
 	"github.com/scam-buster/backend/internal/utils"
@@ -16,34 +17,36 @@ const (
 )
 
 var (
+	urlShorteners = map[string]bool{
+		"bit.ly":      true,
+		"tinyurl.com": true,
+		"t.co":        true,
+		"goo.gl":      true,
+		"short.link":  true,
+		"tiny.cc":     true,
+		"cutt.ly":     true,
+		"short.io":    true,
+	}
+
 	suspiciousTLDs = map[string]int{
-		".xyz":        40,
-		".top":        40,
-		".loan":       50,
-		".win":        45,
-		".review":     35,
-		".click":      40,
-		".country":    35,
-		".stream":     40,
-		".download":   45,
-		".bid":        45,
-		".gq":         50,
-		".ml":         50,
-		".ga":         50,
-		".cf":         50,
-		".tk":         50,
-		".racing":     45,
-		".science":    35,
-		".work":       30,
-		".party":      40,
-		".accountant": 45,
-		".date":       40,
-		".faith":      40,
-		".cricket":    40,
-		".kim":        35,
-		".men":        40,
-		".trade":      40,
-		".webcam":     45,
+		".xyz":    40,
+		".top":    40,
+		".loan":   50,
+		".win":    45,
+		".click":  40,
+		".stream": 40,
+		".bid":    45,
+		".gq":     50,
+		".ml":     50,
+		".ga":     50,
+		".cf":     50,
+		".tk":     50,
+		".work":   30,
+		".party":  40,
+		".date":   40,
+		".men":    40,
+		".trade":  40,
+		".webcam": 45,
 	}
 
 	phishingKeywords = []string{
@@ -55,18 +58,8 @@ var (
 	homoglyphPattern        = regexp.MustCompile(`[0o1il]{3,}`)
 )
 
-type TyposquattingResult struct {
-	IsSuspicious       bool                     `json:"is_suspicious"`
-	MatchedInstitution *models.ValidInstitution `json:"matched_institution,omitempty"`
-	SimilarityScore    float64                  `json:"similarity_score"`
-	Domain             string                   `json:"domain"`
-	Reason             string                   `json:"reason,omitempty"`
-	RiskFactors        []string                 `json:"risk_factors,omitempty"`
-	DomainRiskScore    int                      `json:"domain_risk_score"`
-}
-
 type TyposquattingService interface {
-	CheckTyposquatting(ctx context.Context, domain string) (*TyposquattingResult, error)
+	CheckTyposquatting(url string) (*dto.TyposquattingResult, error)
 }
 
 type typosquattingService struct {
@@ -77,16 +70,16 @@ func NewTyposquattingService(repo repository.Repository) TyposquattingService {
 	return &typosquattingService{repo: repo}
 }
 
-func (s *typosquattingService) CheckTyposquatting(ctx context.Context, domain string) (*TyposquattingResult, error) {
-	institutions, err := s.repo.GetAllValidInstitutions(ctx)
+func (s *typosquattingService) CheckTyposquatting(url string) (*dto.TyposquattingResult, error) {
+	domain := s.extractDomain(url)
+	log.Printf("Checking typosquatting for: %s", domain)
+
+	institutions, err := s.repo.GetAllValidInstitutions()
 	if err != nil {
 		return nil, err
 	}
 
-	domain = strings.ToLower(domain)
-	domain = strings.TrimPrefix(domain, "www.")
-
-	result := &TyposquattingResult{
+	result := &dto.TyposquattingResult{
 		Domain:          domain,
 		IsSuspicious:    false,
 		SimilarityScore: 0.0,
@@ -94,48 +87,120 @@ func (s *typosquattingService) CheckTyposquatting(ctx context.Context, domain st
 		DomainRiskScore: 0,
 	}
 
-	domainParts := strings.Split(domain, ".")
-	if len(domainParts) < 2 {
-		result.RiskFactors = append(result.RiskFactors, "Invalid domain format")
-		result.DomainRiskScore += 20
-		result.IsSuspicious = true
-		result.Reason = "Invalid or malformed domain"
+	// Check for exact matches first
+	bestMatch, bestScore := s.findBestMatch(domain, institutions)
+	result.SimilarityScore = bestScore
+
+	if bestScore == 1.0 {
+		result.MatchedInstitution = bestMatch
+		result.Reason = "Legitimate institution domain"
 		return result, nil
 	}
 
-	baseDomain := extractBaseDomain(domain)
-	domainName := strings.Join(domainParts[:len(domainParts)-1], ".")
-	tld := "." + domainParts[len(domainParts)-1]
+	if bestScore >= 0.8 {
+		result.MatchedInstitution = bestMatch
+	}
 
+	// Check for URL shorteners
+	if urlShorteners[domain] {
+		result.IsSuspicious = true
+		result.DomainRiskScore += 20
+		result.RiskFactors = append(result.RiskFactors, "URL shortener")
+		result.Reason = "URL shortener requires destination verification"
+	}
+
+	// Check similarity for typosquatting
+	if bestScore >= SimilarityThresholdHigh && bestScore < 1.0 {
+		result.IsSuspicious = true
+		result.DomainRiskScore += 50
+		result.Reason = "High similarity to legitimate domain"
+		result.RiskFactors = append(result.RiskFactors, "potential typosquatting")
+	} else if bestScore >= SimilarityThresholdMedium {
+		result.IsSuspicious = true
+		result.DomainRiskScore += 30
+		result.Reason = "Medium similarity to legitimate domain"
+		result.RiskFactors = append(result.RiskFactors, "suspicious similarity")
+	}
+
+	// Check TLD reputation
+	tld := s.extractTLD(domain)
+	if tldRisk := s.getTLDRisk(tld); tldRisk > 0 {
+		result.IsSuspicious = true
+		result.DomainRiskScore += tldRisk
+		result.RiskFactors = append(result.RiskFactors, "suspicious TLD: "+tld)
+		if result.Reason == "" {
+			result.Reason = "Uses suspicious TLD"
+		}
+	}
+
+	// Check suspicious patterns
+	if patternRisk, patterns := s.checkPatterns(domain); patternRisk > 0 {
+		result.IsSuspicious = true
+		result.DomainRiskScore += patternRisk
+		result.RiskFactors = append(result.RiskFactors, patterns...)
+		if result.Reason == "" && len(patterns) > 0 {
+			result.Reason = patterns[0]
+		}
+	}
+
+	// Cap risk score
+	if result.DomainRiskScore > 100 {
+		result.DomainRiskScore = 100
+	}
+
+	log.Printf("Typosquatting result: suspicious=%t, risk=%d, similarity=%.2f",
+		result.IsSuspicious, result.DomainRiskScore, result.SimilarityScore)
+
+	return result, nil
+}
+
+func (s *typosquattingService) extractDomain(url string) string {
+	domain := strings.ToLower(url)
+
+	// Remove protocol
+	if strings.HasPrefix(domain, "http://") {
+		domain = domain[7:]
+	} else if strings.HasPrefix(domain, "https://") {
+		domain = domain[8:]
+	}
+
+	// Remove www prefix
+	domain = strings.TrimPrefix(domain, "www.")
+
+	// Remove path and query parameters
+	if idx := strings.Index(domain, "/"); idx != -1 {
+		domain = domain[:idx]
+	}
+	if idx := strings.Index(domain, "?"); idx != -1 {
+		domain = domain[:idx]
+	}
+
+	return domain
+}
+
+func (s *typosquattingService) findBestMatch(domain string, institutions []models.ValidInstitution) (*models.ValidInstitution, float64) {
 	var bestMatch *models.ValidInstitution
 	var bestScore float64
 
 	for i := range institutions {
 		institution := &institutions[i]
+
 		for _, officialDomain := range institution.OfficialDomains {
 			officialDomain = strings.ToLower(officialDomain)
 			officialDomain = strings.TrimPrefix(officialDomain, "www.")
 
+			// Exact match
 			if domain == officialDomain {
-				result.IsSuspicious = false
-				result.MatchedInstitution = institution
-				result.SimilarityScore = 1.0
-				result.Reason = "Exact match with legitimate institution"
-				result.DomainRiskScore = 0
-				return result, nil
+				return institution, 1.0
 			}
 
-			if baseDomain == officialDomain {
-				result.IsSuspicious = false
-				result.MatchedInstitution = institution
-				result.SimilarityScore = 1.0
-				result.Reason = "Subdomain of legitimate institution"
-				result.DomainRiskScore = 0
-				return result, nil
+			// Subdomain match
+			if s.isSubdomain(domain, officialDomain) {
+				return institution, 1.0
 			}
 
+			// Similarity check
 			similarity := utils.CalculateSimilarity(domain, officialDomain)
-
 			if similarity > bestScore {
 				bestScore = similarity
 				bestMatch = institution
@@ -143,141 +208,71 @@ func (s *typosquattingService) CheckTyposquatting(ctx context.Context, domain st
 		}
 	}
 
-	result.SimilarityScore = bestScore
-	result.MatchedInstitution = bestMatch
-
-	if bestScore >= SimilarityThresholdHigh && bestScore < 1.0 {
-		result.IsSuspicious = true
-		result.DomainRiskScore += 50
-		result.Reason = "High similarity to legitimate domain - potential typosquatting"
-		result.RiskFactors = append(result.RiskFactors, "High similarity to known institution")
-	} else if bestScore >= SimilarityThresholdMedium {
-		result.IsSuspicious = true
-		result.DomainRiskScore += 30
-		result.Reason = "Medium similarity to legitimate domain - investigate further"
-		result.RiskFactors = append(result.RiskFactors, "Medium similarity to known institution")
-	}
-
-	tldRisk := s.checkTLDReputation(tld)
-	if tldRisk > 0 {
-		result.IsSuspicious = true
-		result.DomainRiskScore += tldRisk
-		result.RiskFactors = append(result.RiskFactors, "Suspicious or free TLD: "+tld)
-		if result.Reason == "" {
-			result.Reason = "Domain uses suspicious TLD commonly associated with scams"
-		}
-	}
-
-	patternRisk, patternReasons := s.checkSuspiciousPatterns(domainName)
-	if patternRisk > 0 {
-		result.IsSuspicious = true
-		result.DomainRiskScore += patternRisk
-		result.RiskFactors = append(result.RiskFactors, patternReasons...)
-		if result.Reason == "" && len(patternReasons) > 0 {
-			result.Reason = patternReasons[0]
-		}
-	}
-
-	if result.DomainRiskScore > 100 {
-		result.DomainRiskScore = 100
-	}
-
-	return result, nil
+	return bestMatch, bestScore
 }
 
-func (s *typosquattingService) checkTLDReputation(tld string) int {
+func (s *typosquattingService) isSubdomain(domain, baseDomain string) bool {
+	return strings.HasSuffix(domain, "."+baseDomain)
+}
+
+func (s *typosquattingService) extractTLD(domain string) string {
+	parts := strings.Split(domain, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	return "." + parts[len(parts)-1]
+}
+
+func (s *typosquattingService) getTLDRisk(tld string) int {
 	if score, exists := suspiciousTLDs[tld]; exists {
 		return score
 	}
-
-	freeTLDs := []string{".tk", ".ml", ".ga", ".cf", ".gq"}
-	for _, freeTLD := range freeTLDs {
-		if tld == freeTLD {
-			return 50
-		}
-	}
-
 	return 0
 }
 
-func (s *typosquattingService) checkSuspiciousPatterns(domainName string) (int, []string) {
+func (s *typosquattingService) checkPatterns(domain string) (int, []string) {
 	riskScore := 0
 	reasons := []string{}
 
+	// Extract domain name without TLD
+	parts := strings.Split(domain, ".")
+	if len(parts) < 2 {
+		return 0, reasons
+	}
+	domainName := strings.Join(parts[:len(parts)-1], ".")
+
 	if numberLetterMixPattern.MatchString(domainName) {
 		riskScore += 15
-		reasons = append(reasons, "Contains unusual letter-number combinations")
+		reasons = append(reasons, "unusual letter-number mix")
 	}
 
 	if excessiveHyphensPattern.MatchString(domainName) {
 		riskScore += 20
-		reasons = append(reasons, "Contains excessive hyphens (common in phishing)")
+		reasons = append(reasons, "excessive hyphens")
 	}
 
 	if homoglyphPattern.MatchString(domainName) {
 		riskScore += 25
-		reasons = append(reasons, "Contains potential homoglyph characters (lookalike substitution)")
+		reasons = append(reasons, "potential character substitution")
 	}
 
 	for _, word := range phishingKeywords {
 		if strings.Contains(domainName, word) {
 			riskScore += 20
-			reasons = append(reasons, "Contains suspicious keyword often used in phishing: "+word)
+			reasons = append(reasons, "contains phishing keyword: "+word)
 			break
 		}
 	}
 
 	if len(domainName) > 30 {
 		riskScore += 10
-		reasons = append(reasons, "Unusually long domain name")
+		reasons = append(reasons, "unusually long domain")
 	}
 
-	hyphenCount := strings.Count(domainName, "-")
-	if hyphenCount >= 3 {
+	if strings.Count(domainName, "-") >= 3 {
 		riskScore += 15
-		reasons = append(reasons, "Multiple hyphens in domain (common phishing tactic)")
+		reasons = append(reasons, "multiple hyphens")
 	}
 
 	return riskScore, reasons
-}
-
-func containsAnyKeyword(text string, keywords []string) bool {
-	for _, keyword := range keywords {
-		if strings.Contains(text, keyword) {
-			return true
-		}
-	}
-	return false
-}
-
-func extractBaseDomain(domain string) string {
-	parts := strings.Split(domain, ".")
-	if len(parts) < 2 {
-		return domain
-	}
-
-	if len(parts) == 2 {
-		return domain
-	}
-
-	twoPartTLDs := map[string]bool{
-		"co.id": true, "ac.id": true, "or.id": true, "go.id": true,
-		"co.uk": true, "ac.uk": true, "org.uk": true,
-		"com.au": true, "net.au": true, "org.au": true,
-		"co.jp": true, "ne.jp": true, "or.jp": true,
-		"com.sg": true, "edu.sg": true, "gov.sg": true,
-		"com.my": true, "net.my": true, "org.my": true,
-	}
-
-	if len(parts) >= 3 {
-		possibleTLD := strings.Join(parts[len(parts)-2:], ".")
-		if twoPartTLDs[possibleTLD] {
-			if len(parts) == 3 {
-				return domain
-			}
-			return strings.Join(parts[len(parts)-3:], ".")
-		}
-	}
-
-	return strings.Join(parts[len(parts)-2:], ".")
 }

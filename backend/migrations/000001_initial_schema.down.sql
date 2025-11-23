@@ -1,19 +1,19 @@
--- Migration Rollback: 000001_initial_schema
--- Description: Drop all tables, indexes, triggers, and types created in the up migration
+-- Drop initial database schema for Scam Buster application
+-- This removes all tables, indexes, triggers, and functions created in the initial migration
 
--- Drop triggers first
-DROP TRIGGER IF EXISTS update_scan_results_updated_at ON scan_results;
+-- Drop triggers
 DROP TRIGGER IF EXISTS update_valid_institutions_updated_at ON valid_institutions;
 
--- Drop trigger function
+-- Drop function
 DROP FUNCTION IF EXISTS update_updated_at_column();
 
--- Drop tables (CASCADE to remove dependent objects)
+-- Drop tables in reverse order
+DROP TABLE IF EXISTS rate_limits CASCADE;
+DROP TABLE IF EXISTS external_api_cache CASCADE;
+DROP TABLE IF EXISTS url_redirects CASCADE;
+DROP TABLE IF EXISTS typosquatting_data CASCADE;
 DROP TABLE IF EXISTS scan_results CASCADE;
 DROP TABLE IF EXISTS valid_institutions CASCADE;
 
--- Drop ENUM type
-DROP TYPE IF EXISTS verdict_type;
-
--- Drop UUID extension (only if not used by other schemas)
+-- Note: We don't drop extensions as they might be used by other applications
 -- DROP EXTENSION IF EXISTS "uuid-ossp";

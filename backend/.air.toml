@@ -28,6 +28,12 @@ tmp_dir = "tmp"
   send_interrupt = false
   stop_on_error = false
 
+# Environment variables for headless Chrome support
+[build.envs]
+  CHROME_BIN = "/usr/bin/google-chrome-stable"
+  DISPLAY = ":99"
+  CGO_ENABLED = "0"
+
 [color]
   app = ""
   build = "yellow"

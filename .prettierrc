@@ -1,0 +1,11 @@
+{
+  "overrides": [
+    {
+      "files": ["*.jsonc", "*.lock"],
+      "options": {
+        "parser": "json",
+        "trailingComma": "none"
+      }
+    }
+  ]
+}
